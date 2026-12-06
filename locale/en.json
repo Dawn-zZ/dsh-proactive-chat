@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Proactive chat",
+    "description": "Checks in on you on a timer: warm, context-aware openers that follow up on what you said, and replies split into short, human-like messages. Supports global / workspace / session scope. Off by default — turn it on under Settings → Proactive Chat."
+  }
+}
