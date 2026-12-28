@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-proactive-chat-test-'));
 process.env.DSH_HOME = TMP;
@@ -305,7 +306,7 @@ function mountSettingsClient() {
   exported.apply(ctx);
   const t = (k) => (ctx.dict && ctx.dict[k] !== undefined ? ctx.dict[k] : k);
   const render = (state) => { forced = state; hookIndex = 0; return exported.SettingsSection({ t }); };
-  return { src, render, t };
+  return { src, render, t, exported };
 }
 
 function walk(node, visit) {
@@ -868,4 +869,217 @@ test('写入闸门端到端：非法补丁 400 且不落盘，合法补丁写入
   const crossSite = await call({ maxChars: 80 }, { 'sec-fetch-site': 'cross-site' });
   assert.equal(crossSite.status, 403);
   assert.equal(plugin.getConfig().maxChars, 60);
+});
+
+test('会话目录：只列未归档、补实时标题、事件推送合并，注册表不可用时 fail-closed', async () => {
+  resetState();
+  const routes = [];
+  const listeners = new Map();
+  const cleanups = [];
+  let registry = { archivedSessionIds: ['session-archived'] };
+  const rows = [
+    { header: { id: 'session-aaaabbbb-cccc-dddd-000011112222', cwd: '/w/alpha', title: '' } },
+    { header: { id: 'session-archived', cwd: '/w/old', title: '已归档' } },
+    { header: { id: 'mnemon-internal', cwd: '/w/alpha', title: '反刍' } },
+    { header: { id: 'session-subagent', cwd: '/w/alpha', origin: 'subagent', title: '子代理' } },
+    { header: { id: 'session-99998888-7777-6666-555544443333', cwd: '/w/beta', title: '已有标题' } },
+  ];
+  const observedTitles = new Map([['session-aaaabbbb-cccc-dddd-000011112222', '修复登录问题']]);
+  const titleReads = [];
+  const sessionQuery = {
+    async listSessions() { return rows; },
+    async readTitleSnapshots(ids) {
+      titleReads.push([...ids]);
+      return ids.map((id) => observedTitles.has(id)
+        ? { sessionId: id, status: 'fulfilled', value: { title: { title: observedTitles.get(id) } } }
+        : { sessionId: id, status: 'rejected', reason: new Error('no title') });
+    },
+  };
+  const ctx = {
+    inject(names, cb) { if (names.includes('sessionQuery') || names.includes('webServer')) cb(ctx); return ctx; },
+    effect(cb) { const d = cb(); if (typeof d === 'function') cleanups.push(d); return d; },
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+      return () => {};
+    },
+    get(name) {
+      if (name === 'workspaceRegistry') return registry;
+      if (name === 'sessionQuery') return sessionQuery;
+      return undefined;
+    },
+    sessionQuery,
+    webServer: { register(route) { routes.push(route); return () => {}; } },
+  };
+  const emit = (name, ...args) => { for (const fn of listeners.get(name) || []) fn(...args); };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  apply(ctx, { enabled: false });
+
+  const statusRoute = routes.find((r) => String(r.path).endsWith('/status'));
+  const eventsRoute = routes.find((r) => String(r.path).endsWith('/events'));
+  assert.ok(statusRoute && eventsRoute, 'status 与 events 桥均已注册');
+
+  const getStatus = async () => {
+    let status = 0;
+    let raw = '';
+    const req = Readable.from([]);
+    req.method = 'GET'; req.headers = { host: '127.0.0.1:1234' }; req.socket = { remoteAddress: '127.0.0.1' };
+    const res = { writeHead(s) { status = s; }, end(b) { raw = String(b); } };
+    await statusRoute.handler(req, res);
+    return { status, body: JSON.parse(raw) };
+  };
+  const initial = await getStatus();
+  assert.equal(initial.status, 200);
+  const first = initial.body.value;
+  assert.deepEqual(first.sessions.map((s) => s.sessionId), [
+    'session-aaaabbbb-cccc-dddd-000011112222',
+    'session-99998888-7777-6666-555544443333',
+  ]);
+  assert.deepEqual(first.sessions.map((s) => s.title), ['修复登录问题', '已有标题']);
+  assert.deepEqual(first.workspaces.map((w) => w.cwd), ['/w/alpha', '/w/beta']);
+  assert.equal(titleReads.at(-1).includes('session-archived'), false, '已归档会话不读取标题');
+  assert.equal(titleReads.at(-1).includes('mnemon-internal'), false, '内部会话不读取标题');
+
+  const openEvents = async (headers = {}) => {
+    const res = new EventEmitter();
+    res.chunks = []; res.status = 0; res.headersOut = {};
+    res.writeHead = (s, h) => { res.status = s; res.headersOut = h || {}; };
+    res.flushHeaders = () => {};
+    res.write = (chunk) => { res.chunks.push(String(chunk)); return true; };
+    res.end = (chunk) => { if (chunk != null) res.chunks.push(String(chunk)); res.emit('close'); };
+    const req = Readable.from([]);
+    req.method = 'GET'; req.headers = { host: '127.0.0.1:1234', ...headers }; req.socket = { remoteAddress: '127.0.0.1' };
+    await eventsRoute.handler(req, res);
+    return res;
+  };
+  const catalogOf = (res) => {
+    const frames = res.chunks.join('').split('\n\n').map((part) => {
+      const data = part.split('\n').find((line) => line.startsWith('data: '));
+      if (!data) return null;
+      try { return JSON.parse(data.slice(6)); } catch { return null; }
+    }).filter((frame) => frame && frame.type === 'catalog');
+    return frames.at(-1)?.value;
+  };
+
+  const sse = await openEvents({ accept: 'text/event-stream' });
+  assert.equal(sse.status, 200);
+  assert.equal(sse.headersOut['Content-Type'], 'text/event-stream; charset=utf-8');
+  assert.ok(sse.chunks.join('').includes('retry: 1500'));
+  await sleep(20);
+  assert.equal(catalogOf(sse).sessions.length, 2);
+
+  // 标题事件：在场会话原地换标题，连续事件合并后推送，不重新拉目录也可生效。
+  observedTitles.set('session-aaaabbbb-cccc-dddd-000011112222', '修复登录问题 · 新标题');
+  emit('session/event', { id: 'session-aaaabbbb-cccc-dddd-000011112222' }, { type: 'session/title', data: { title: '修复登录问题 · 新标题' } });
+  await sleep(80);
+  assert.equal(catalogOf(sse).sessions[0].title, '修复登录问题 · 新标题');
+
+  // 已归档会话的标题事件忽略，不推送。
+  const framesBefore = sse.chunks.join('').split('event: catalog').length;
+  emit('session/event', { id: 'session-archived' }, { type: 'session/title', data: { title: '不该出现' } });
+  await sleep(120);
+  assert.equal(sse.chunks.join('').split('event: catalog').length, framesBefore);
+  assert.equal(catalogOf(sse).sessions.some((s) => s.sessionId === 'session-archived'), false);
+
+  // 归档 → 从候选消失；恢复归档 → 带最新标题重新出现。
+  registry = { archivedSessionIds: ['session-archived', 'session-aaaabbbb-cccc-dddd-000011112222'] };
+  emit('workspace/session-archived', {});
+  await sleep(110);
+  assert.deepEqual(catalogOf(sse).sessions.map((s) => s.sessionId), ['session-99998888-7777-6666-555544443333']);
+
+  registry = { archivedSessionIds: ['session-archived'] };
+  emit('workspace/session-unarchiving', {});
+  await sleep(110);
+  assert.deepEqual(catalogOf(sse).sessions.map((s) => s.sessionId), [
+    'session-aaaabbbb-cccc-dddd-000011112222',
+    'session-99998888-7777-6666-555544443333',
+  ]);
+  assert.equal(catalogOf(sse).sessions[0].title, '修复登录问题 · 新标题');
+
+  // 新会话先有标题事件、后进目录：补一次刷新，仍不带归档会话。
+  rows.push({ header: { id: 'session-new', cwd: '/w/gamma', title: '' } });
+  observedTitles.set('session-new', '新开会话');
+  emit('session/event', { id: 'session-new' }, { type: 'session/title', data: { title: '新开会话' } });
+  await sleep(140);
+  assert.ok(catalogOf(sse).sessions.some((s) => s.sessionId === 'session-new' && s.title === '新开会话'));
+
+  // 注册表暂不可用：status 与推送都不暴露任何旧候选。
+  registry = null;
+  const empty = await getStatus();
+  assert.deepEqual(empty.body.value.sessions, []);
+  assert.deepEqual(empty.body.value.workspaces, []);
+  emit('workspace/session-deleted', {});
+  await sleep(110);
+  assert.deepEqual(catalogOf(sse).sessions, []);
+
+  // 跨站订阅拒绝。
+  const blocked = await openEvents({ 'sec-fetch-site': 'cross-site' });
+  assert.equal(blocked.status, 403);
+
+  // 清理 SSE 连接与心跳，避免测试进程残留。
+  sse.emit('close');
+  sse.end();
+  for (const dispose of cleanups) { try { dispose(); } catch { /* noop */ } }
+});
+
+test('设置页会话展示：有标题用标题 + 目录名·末尾8位，无标题用目录名·短ID，已归档登记仍可取消', () => {
+  const { src, render, exported } = SETTINGS;
+  const idTitle = 'session-07d59b50-ff1a-4f64-8896-343178002b79';
+  const idPlain = 'session-11112222-3333-4444-5555-666677778888';
+  const idGone = 'session-deadbeef-0000-0000-0000-00000000abcd';
+  const longTitle = '这是一条特别特别长、长到会把胶囊或下拉撑破的会话标题';
+  const sessions = [
+    { sessionId: idTitle, title: longTitle, cwd: '/work/alpha' },
+    { sessionId: idPlain, title: '', cwd: '/work/beta/' },
+  ];
+  const workspaces = [{ cwd: '/work/alpha' }, { cwd: '/work/beta' }];
+  const cfgAll = { ...DEFAULTS, enabled: true, scope: 'session', sessions: { [idTitle]: {}, [idPlain]: {}, [idGone]: {} } };
+  const tree = render({ 0: { status: 'ready' }, 1: cfgAll, 2: sessions, 3: workspaces, 13: 'basic' });
+  const chips = findNodes(tree, (n) => n.props && n.type === 'button' && n.props.className === 'dpc-chip');
+  const chipOf = (id) => chips.find((n) => String(n.props.title || '').includes(id));
+  const titled = chipOf(idTitle);
+  const plain = chipOf(idPlain);
+  const gone = chipOf(idGone);
+  assert.ok(titled && plain && gone, '三条已登记会话都渲染为胶囊');
+  const titledText = textOf(titled);
+  assert.ok(titledText.includes(longTitle + '\n'), '有标题显示完整标题，由样式负责省略');
+  assert.ok(titledText.includes('alpha · 78002b79\n'), '标题下方补目录名与末尾 8 位');
+  assert.equal(titled.props.title, `${longTitle} · /work/alpha · ${idTitle}`, '悬停可看完整标题、目录与 ID');
+  const plainText = textOf(plain);
+  assert.ok(plainText.includes('beta · 77778888\n'));
+  assert.equal(plainText.includes('beta · 77778888\nbeta · 77778888'), false, '无标题时回退只显示一次');
+  const goneText = textOf(gone);
+  assert.ok(goneText.includes('0000abcd\n'));
+  assert.equal(goneText.includes('session-deadbeef'), false, '不在界面露出长会话 ID');
+  assert.equal(gone.props.title, idGone, '已归档会话仍可凭悬停完整 ID 辨认并点击 × 取消登记');
+  assert.ok(src.includes('function shortSessionId(sessionId)'));
+  assert.ok(src.includes("return text.length > 12 ? text.slice(-8) : text;"));
+  assert.ok(src.includes('function sessionWorkspaceLabel(cwd)'));
+  assert.equal(src.includes('function sessionName('), false);
+  assert.ok(src.includes('styles.sessionChipTitle') && src.includes("textOverflow: 'ellipsis'"));
+
+  // 下拉候选：未登记的无标题会话用同一个回退；有标题的候选带第二行元信息。
+  const cfgTitleOnly = { ...DEFAULTS, enabled: true, scope: 'session', sessions: { [idTitle]: {} } };
+  const open = render({ 0: { status: 'ready' }, 1: cfgTitleOnly, 2: sessions, 3: workspaces, 13: 'basic', 15: '', 16: true });
+  const options = findNodes(open, (n) => n.props && n.props.role === 'option');
+  assert.equal(options.length, 1);
+  assert.ok(textOf(options[0]).includes('beta · 77778888\n'));
+  assert.equal(textOf(options[0]).includes('beta · 77778888\nbeta · 77778888'), false);
+  const cfgPlainOnly = { ...DEFAULTS, enabled: true, scope: 'session', sessions: { [idPlain]: {} } };
+  const open2 = render({ 0: { status: 'ready' }, 1: cfgPlainOnly, 2: sessions, 3: workspaces, 13: 'basic', 15: '', 16: true });
+  const opt2 = findNodes(open2, (n) => n.props && n.props.role === 'option');
+  assert.equal(opt2.length, 1);
+  const opt2Text = textOf(opt2[0]);
+  assert.ok(opt2Text.includes(longTitle + '\n'));
+  assert.ok(opt2Text.includes('alpha · 78002b79\n'));
+  assert.equal(opt2[0].props.title, `${longTitle} · /work/alpha · ${idTitle}`);
+
+  // 实时目录：只合并 sessions / workspaces，不调 applyValue / setCfg，不动未保存草稿与已登记键。
+  assert.equal(exported.EVENTS_PATH, '/api/dsh-proactive-chat/events');
+  assert.ok(src.includes('new EventSource(EVENTS_PATH)'));
+  const mergeBlock = src.slice(src.indexOf('const onCatalog ='), src.indexOf("source.addEventListener('catalog'"));
+  assert.ok(mergeBlock.includes('setSessions(nextSessions)'));
+  assert.ok(mergeBlock.includes('setWorkspaces('));
+  assert.equal(/setCfg|applyValue|setSavedSnap|setQuery\(|setPickerOpen/.test(mergeBlock), false);
+  assert.ok(src.includes("source.removeEventListener('catalog', onCatalog)") && src.includes('source.close()'));
 });

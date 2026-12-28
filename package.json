@@ -1,6 +1,6 @@
 {
   "name": "dsh-proactive-chat",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "主动对话 + 回复拆多条小消息，像真人一样陪老大聊天；不写死微信，支持全局/工作区/会话三档生效范围。",
   "type": "module",
   "license": "MIT",
