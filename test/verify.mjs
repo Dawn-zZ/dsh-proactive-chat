@@ -18,6 +18,8 @@ const { localDayKey, readState, writeState, appendEvent, appendReceipt, runtimeS
 const { resolvePending, effectiveInterval, feedbackSummary, feedbackConfig } = await import('../lib/feedback.js');
 const { apply } = await import('../lib/index.js');
 const { LIMITS, MOOD_MAX, PREVIEW_MAX, QUIET_MAX_RANGES, QUIET_MAX_LEN, WX_FIELD_MAX, MAP_MAX_KEYS, KEY_MAX_LEN, normalizeQuietHours, validatePatch } = await import('../lib/limits.js');
+const { PROACTIVE_TONE, recentContext, unansweredCount, occasionGate, buildProactivePrompt } = await import('../lib/occasion.js');
+const { budgetSteps, deliverBudgeted } = await import('../lib/delivery.js');
 
 function resetState() {
   try { fs.unlinkSync(STATE_FILE); } catch { /* noop */ }
@@ -167,8 +169,8 @@ test('单条限流只重试该条，不整轮重发；用户插话立即停发',
   const a = makeAgent('第一条是这个。\n第二条是这个。\n第三条是这个。', {
     onFollowup(ev) { eventsRef = ev; },
   });
-  const { engine } = mount({ enabled: true, ...FAST }, { im, agents: a.agents });
-  const r = await engine.fireOne(target(FAST), true);
+  const { engine } = mount({ enabled: true, maxBubblesPerRound: 3, ...FAST }, { im, agents: a.agents });
+  const r = await engine.fireOne(target({ ...FAST, maxBubblesPerRound: 3 }), true);
   assert.equal(r.ok, 2);
   assert.equal(r.fails, 0);
   assert.equal(r.stopped, 'user-interrupted');
@@ -345,7 +347,10 @@ function draftOf(cfg) {
 test('设置页渲染不把子节点传给 void 元素（React #137 回归）', () => {
   const { render } = SETTINGS;
   const loading = render({ 0: { status: 'loading' } });
-  assert.equal(loading.type, 'div');
+  assert.equal(loading.type, 'p', '读取期间纯文本提示，不带卡片框');
+  assert.equal(loading.children[0], '正在读取配置…', '统一提示语');
+  assert.equal(loading.props.style.fontSize, '12px', '提示字号与其他设置页一致');
+  assert.equal(loading.props.style.margin, 0, '提示无外框内边距');
   // 四个页签都渲染一遍，任何 void 元素带子节点都会在此抛错。
   for (const [i, tab] of ['basic', 'timing', 'delivery', 'runtime'].entries()) {
     const tree = render({ 0: { status: 'ready' }, 1: { ...DEFAULTS, enabled: true }, 13: tab });
@@ -425,7 +430,7 @@ test('设置页引擎状态常驻头部，保存栏按脏态提示且每个页�
   const { render, src } = SETTINGS;
   const cfg = draftOf({ ...DEFAULTS, enabled: true });
   const loaded = { 0: { status: 'ready' }, 1: cfg, 4: true, 18: JSON.stringify(cfg) };
-  const tabs = { basic: '基本', timing: '时间', delivery: '投递', runtime: '运行' };
+  const tabs = { basic: '基本', timing: '时间', delivery: '投递', runtime: '运行', session: '会话' };
   for (const tab of Object.keys(tabs)) {
     const tree = render({ ...loaded, 13: tab });
     const text = textOf(tree);
@@ -440,14 +445,14 @@ test('设置页引擎状态常驻头部，保存栏按脏态提示且每个页�
     assert.equal(status.length, 1, tab);
     assert.deepEqual(status[0].children, ['所有改动已保存']);
     const tabsNodes = findNodes(tree, (n) => n.type === 'button' && n.props && n.props.role === 'tab');
-    assert.equal(tabsNodes.length, 4);
+    assert.equal(tabsNodes.length, 5);
     for (const t of tabsNodes) assert.equal(t.props['aria-controls'], 'dpc-pane-' + t.props.id.replace('dpc-tab-', ''));
   }
   // 停用且引擎未运行：徽标同样常驻在头部。
   const idle = render({ 0: { status: 'ready' }, 1: cfg, 4: false, 13: 'timing' });
   assert.ok(textOf(idle).includes('引擎未运行'));
   // 有未保存改动：保存可用并提示未保存。
-  const dirty = render({ 0: { status: 'ready' }, 1: { ...cfg, scope: 'workspace' }, 4: true, 18: JSON.stringify(cfg), 13: 'basic' });
+  const dirty = render({ 0: { status: 'ready' }, 1: { ...cfg, scope: 'session' }, 4: true, 18: JSON.stringify(cfg), 13: 'basic' });
   const dirtyText = textOf(dirty);
   assert.ok(dirtyText.includes('有未保存的改动'));
   const dirtySave = findNodes(dirty, (n) => n.type === 'button' && (n.children || []).includes('保存设置'))[0];
@@ -607,8 +612,8 @@ test('设置页侧栏菜单图标注册为与头部同源的大肥鱼头像', ()
 test('输入边界表：后端 validatePatch 拒绝越界、错类型与跨字段矛盾，整包拒绝不静默截断', () => {
   // 数值字段：每个边界的最小值以下、最大值以上都拒绝，边界本身接受。
   for (const [key, spec] of Object.entries(LIMITS)) {
-    // minChars 的合法上界 500 需要配合一个足够大的 maxChars；默认 maxChars=42 时 500 会因跨字段约束被拒。
-    const ctx = key === 'minChars' ? { ...DEFAULTS, maxChars: 500, minChars: 8 } : DEFAULTS;
+    // minChars 的合法上界 500 需要配合一个足够大的 maxChars；默认 maxChars 时 500 会因跨字段约束被拒。
+    const ctx = key === 'minChars' ? { ...DEFAULTS, maxChars: 500, minChars: DEFAULTS.minChars } : DEFAULTS;
     const mid = spec.integer ? Math.max(spec.min, 1) : spec.min;
     if (spec.integer) {
       assert.equal(validatePatch({ [key]: mid }, ctx).ok, true, key + ' min accepted');
@@ -649,7 +654,7 @@ test('输入边界表：后端 validatePatch 拒绝越界、错类型与跨字�
   assert.equal(validatePatch({ maxChars: 20, minChars: 20 }, DEFAULTS).ok, true);
   assert.equal(validatePatch({ maxChars: 500 }, DEFAULTS).ok, true);
   assert.equal(validatePatch({ minChars: 4 }, DEFAULTS).ok, true);
-  const cross = validatePatch({ minChars: 43 }, DEFAULTS);
+  const cross = validatePatch({ minChars: DEFAULTS.maxChars + 1 }, DEFAULTS);
   assert.equal(cross.ok, false);
   assert.ok(cross.error.includes('不能大于'));
   assert.equal(validatePatch({ minChars: 30, maxChars: 20 }, DEFAULTS).ok, false, '同包跨字段也要查');
@@ -720,9 +725,13 @@ test('设置页输入限制：范围表与后端一致，输入框带原生属�
   assert.ok(block, 'INPUT_LIMITS found');
   const clientLimits = vm.runInNewContext('(' + block[1] + ')');
   const NATIVE = {
-    intervalMin: ['intervalMs', 60000], minIdleMin: ['minIdleMs', 60000], maxPerDay: ['maxPerDay', 1],
+    intervalMin: ['intervalMs', 60000], intervalJitter: ['intervalJitter', 1],
+    maxUnanswered: ['maxUnanswered', 1], contextMessages: ['contextMessages', 1],
+    minIdleMin: ['minIdleMs', 60000], maxPerDay: ['maxPerDay', 1],
+    maxPerTargetPerDay: ['maxPerTargetPerDay', 1],
     replyWindowMin: ['replyWindowMs', 60000], coolAfterMisses: ['coolAfterMisses', 1], coolMin: ['coolMs', 60000],
     warmAfterReplies: ['warmAfterReplies', 1], maxChars: ['maxChars', 1], minChars: ['minChars', 1],
+    maxBubblesPerRound: ['maxBubblesPerRound', 1],
     paceBaseMs: ['paceBaseMs', 1], pacePerCharMs: ['pacePerCharMs', 1], paceJitter: ['paceJitter', 1],
   };
   assert.deepEqual(Object.keys(clientLimits).sort(), Object.keys(NATIVE).sort());
@@ -770,7 +779,7 @@ test('设置页输入限制：范围表与后端一致，输入框带原生属�
     assert.equal(p.step, clientLimits[key].step, key + ' step attr');
     assert.equal(p['aria-label'], SETTINGS.t(key), key + ' aria-label matches translated label');
   }
-  assert.equal(found.intervalMin.value, '30', '分钟回显来自毫秒配置，不是空值');
+  assert.equal(found.intervalMin.value, '40', '分钟回显来自毫秒配置，不是空值');
   assert.equal(found.minIdleMin.value, '5');
   assert.equal(found.replyWindowMin.value, '30');
   assert.equal(found.coolMin.value, '120');
@@ -1082,4 +1091,626 @@ test('设置页会话展示：有标题用标题 + 目录名·末尾8位，无�
   assert.ok(mergeBlock.includes('setWorkspaces('));
   assert.equal(/setCfg|applyValue|setSavedSnap|setQuery\(|setPickerOpen/.test(mergeBlock), false);
   assert.ok(src.includes("source.removeEventListener('catalog', onCatalog)") && src.includes('source.close()'));
+});
+
+/* ── 按目标反馈与配额 / 候选顺延 / 跳过原因面板 ─────────────────────── */
+const {
+  targetOf, bumpTargetSent, recordSkip, clearDeferred, targetLimit,
+  rankCandidates, applyTargetFeedback, skipPanel,
+} = await import('../lib/targets.js');
+
+test('按目标统计与配额：单会话独立计数，超限只跳过该会话且原因码可回放', () => {
+  resetState();
+  const s = readState();
+  const cfg = { ...DEFAULTS, enabled: true, minIdleMs: 0, maxPerDay: 10, maxPerTargetPerDay: 2, quietHours: '' };
+  const now = Date.now();
+  assert.equal(targetLimit(cfg, s, 's1', now), '');
+
+  bumpTargetSent(s, 's1', now);
+  assert.equal(targetOf(s, 's1').dayCount, 1);
+  assert.equal(targetOf(s, 's2').dayCount, 0);
+  assert.equal(targetLimit(cfg, s, 's1', now + 1000), '');
+
+  bumpTargetSent(s, 's1', now + 2000);
+  s.lastFireAt = now;
+  assert.equal(targetLimit(cfg, s, 's1', now + 3000), 'target-daily-cap');
+  assert.equal(targetLimit(cfg, s, 's2', now + 3000), '', '另一个会话不受影响');
+
+  // 静默 / 全局配额 / 空闲优先于目标级限制
+  assert.equal(targetLimit({ ...cfg, quietHours: '00:00-23:59' }, s, 's2', now), 'quiet');
+  assert.equal(targetLimit({ ...cfg, maxPerDay: 2 }, { ...s, dayCount: 2 }, 's2', now), 'daily-cap');
+  assert.equal(targetLimit({ ...cfg, minIdleMs: 60000 }, s, 's2', now), 'idle');
+
+  recordSkip(s, 's1', 'target-daily-cap', now + 3000);
+  recordSkip(s, 's1', 'target-daily-cap', now + 4000);
+  writeState(s);
+  const reloaded = readState();
+  assert.equal(targetOf(reloaded, 's1').dayCount, 2, 'byTarget 落盘可回放');
+  const panel = skipPanel(reloaded, now + 4000);
+  assert.equal(panel.deferred.length, 1);
+  assert.equal(panel.deferred[0].sessionId, 's1');
+  assert.equal(panel.deferred[0].count, 2);
+  assert.equal(panel.deferred[0].reason, 'target-daily-cap');
+  assert.equal(panel.recent.length, 2);
+  assert.equal(panel.byTarget.find((x) => x.sessionId === 's1').dayCount, 2);
+
+  clearDeferred(reloaded, 's1');
+  assert.equal(skipPanel(reloaded).deferred.length, 0);
+});
+
+test('候选顺延与反馈面板：顺延目标优先，按目标冷却/提频互不牵连', () => {
+  resetState();
+  const s = readState();
+  const now = Date.now();
+  const cfg = { ...DEFAULTS, enabled: true, intervalMs: 30 * 60_000, minIdleMs: 0 };
+  const fb = feedbackConfig(cfg);
+
+  recordSkip(s, 's2', 'agent-busy', now - 1000);
+  s.lastFireBySession = { s1: now - 60000, s2: now - 600000, s3: now - 600000 };
+  const ranked = rankCandidates([{ sessionId: 's1' }, { sessionId: 's2' }, { sessionId: 's3' }], s, now);
+  assert.deepEqual(ranked.map((x) => x.sessionId), ['s2', 's3', 's1'], '顺延的 s2 排最前，其余按最久未触发');
+
+  // s1 连续无回复只冷却 s1
+  applyTargetFeedback(s, 's1', 'no-reply', fb, cfg, now);
+  applyTargetFeedback(s, 's1', 'no-reply', fb, cfg, now + 1000);
+  const r = applyTargetFeedback(s, 's1', 'no-reply', fb, cfg, now + 2000);
+  assert.equal(r.cooling, true);
+  assert.equal(targetLimit(cfg, s, 's1', now + 3000), 'target-cooldown');
+  assert.equal(targetLimit(cfg, s, 's2', now + 3000), '');
+  assert.ok(effectiveInterval(cfg, s, now + 3000, 's1') > effectiveInterval(cfg, s, now + 3000, 's2'));
+
+  // 解除冷却后 s2 连续回复只提频 s2
+  s.byTarget.s1.cooldownUntil = 0;
+  applyTargetFeedback(s, 's2', 'reply', fb, cfg, now + 4000);
+  const warm = applyTargetFeedback(s, 's2', 'reply', fb, cfg, now + 5000);
+  assert.equal(warm.warming, true);
+  assert.equal(skipPanel(s, now + 5000).byTarget.find((x) => x.sessionId === 's2').status, 'warming');
+  assert.ok(effectiveInterval(cfg, s, now + 5000, 's2') < effectiveInterval(cfg, s, now + 5000, 's1'));
+  assert.ok(feedbackSummary(s, cfg, now + 5000).byTarget.some((x) => x.sessionId === 's2'));
+});
+
+test('tick 遍历全候选：受限目标记录跳过原因，顺延目标下一轮优先', async () => {
+  resetState();
+  const wxDir = path.join(TMP, 'integrations', 'dsh-weixin');
+  fs.mkdirSync(wxDir, { recursive: true });
+  fs.writeFileSync(path.join(wxDir, 'config.json'), JSON.stringify({ accounts: [{ botId: 'bot-1' }] }));
+  fs.mkdirSync(path.join(wxDir, 'accounts', 'bot-1'), { recursive: true });
+  fs.writeFileSync(path.join(wxDir, 'accounts', 'bot-1', 'state.json'),
+    JSON.stringify({ sessions: { 'p2p:u1': 's1', 'p2p:u2': 's2' } }));
+  const eventsA = [], eventsB = [];
+  const agents = {
+    get: (sid) => ({
+      status: 'idle', model: 'm',
+      session: { events: sid === 's1' ? eventsA : eventsB, get seq() { return (sid === 's1' ? eventsA : eventsB).length; } },
+      whenIdle: async () => {},
+      followup(msg) {
+        const evs = sid === 's1' ? eventsA : eventsB;
+        evs.push({ seq: evs.length + 1, type: 'user/message', data: { message: { content: [{ type: 'text', text: msg.content[0].text }] } } });
+        evs.push({ seq: evs.length + 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '老大，这条是 s1/s2 的主动问候，今天怎么样？' }] } } });
+        evs.push({ seq: evs.length + 1, type: 'turn/end', data: { reason: 'stop' } });
+      },
+    }),
+  };
+  const sent = [];
+  const im = { listBots: async () => [{ botId: 'bot-1', channel: 'weixin' }], send: async (bot, draft, text) => { sent.push({ draft, text }); return { id: 'ok' }; } };
+  const catalog = {
+    list: async () => [
+      { sessionId: 's1', cwd: '/w', title: 'A', userId: 'u1', updatedAt: 100 },
+      { sessionId: 's2', cwd: '/w', title: 'B', userId: 'u2', updatedAt: 90 },
+    ],
+  };
+  const cfg = { ...DEFAULTS, ...FAST, enabled: true, scope: 'global', activeHours: '', quietHours: '', minIdleMs: 0, maxPerDay: 10, maxPerTargetPerDay: 1 };
+  const { engine } = mount(cfg, { agents, im, sessionRegistry: catalog, sessions: catalog });
+  engine.stop();
+
+  const first = await engine.tick();
+  assert.ok(first.ok > 0, '首轮触发一个目标');
+  const firedSid = first.session || (sent[0]?.draft?.route?.toUserId === 'u1' ? 's1' : 's2');
+  assert.equal(Object.keys(engine.getState().byTarget).length, 1);
+  assert.equal(skipPanel(engine.getState()).recent.length, 0);
+
+  // 第二轮：已触发目标达到单会话上限被跳过，另一个目标成功，且顺延队列清掉它
+  const second = await engine.tick();
+  assert.ok(second.ok > 0, '另一个候选不受影响');
+  assert.equal(sent.length, first.ok + second.ok);
+  const panel = skipPanel(engine.getState());
+  assert.ok(panel.recent.some((x) => x.reason === 'target-daily-cap'), '记录跳过原因');
+  assert.ok(panel.deferred.some((x) => x.sessionId === firedSid && x.reason === 'target-daily-cap'));
+
+  // 第三轮：两个目标都达上限，全部跳过并保留原因
+  const third = await engine.tick();
+  assert.equal(third.skipped, 'all-limited');
+  assert.equal(sent.length, first.ok + second.ok, '未新增投递');
+  assert.equal(skipPanel(engine.getState()).deferred.length, 2);
+});
+
+test('设置页运行页展示跳过原因面板与单会话配额输入', () => {
+  const { render, src } = SETTINGS;
+  const base = draftOf({ ...DEFAULTS, enabled: true, maxPerTargetPerDay: 3 });
+  const loaded = { 0: { status: 'ready' }, 1: base, 4: true, 18: JSON.stringify(base), 13: 'timing' };
+  const inputs = findNodes(render(loaded), (n) => n.type === 'input' && n.props && n.props['aria-label'] === '单会话每天最多（次）');
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].props.value, 3);
+  assert.equal(inputs[0].props.min, 0);
+  assert.equal(inputs[0].props.max, 20);
+
+  const runtimeLoaded = {
+    0: { status: 'ready' }, 1: base, 4: true, 18: JSON.stringify(base), 13: 'runtime',
+    19: {
+      recent: [{ at: '2026-12-29T10:00:00Z', sessionId: 'abcdef123456', reason: 'target-daily-cap' }],
+      deferred: [{ sessionId: 'abcdef123456', at: 1000, reason: 'target-daily-cap', count: 2 }],
+      byTarget: [{ sessionId: 'abcdef123456', status: 'cooling', dayCount: 2, consecutiveMisses: 3 }],
+    },
+    2: [{ sessionId: 'abcdef123456', title: '常联系的人', cwd: '/w/chat' }],
+  };
+  const text = textOf(render(runtimeLoaded));
+  assert.ok(text.includes('跳过原因与候选顺延'));
+  assert.ok(text.includes('该会话今日配额已满'));
+  assert.ok(text.includes('顺延中的候选'));
+  assert.ok(text.includes('按会话反馈'));
+  assert.ok(src.includes('function skipLabelKey(reason)'));
+  assert.ok(text.includes('常联系的人'), '用可读会话名而不是 ID');
+  assert.equal(text.includes('123456'), false, '诊断列表不露出 sessionId');
+  assert.ok(text.includes('顺延 2 次'), '展示顺延次数');
+  const tree = render(runtimeLoaded);
+  const logBoxes = findNodes(tree, (n) => n.props && n.props.style && n.props.style.maxHeight === '300px' && n.props.style.overflowY === 'auto');
+  assert.equal(logBoxes.length, 1, '三块列表合并在一个日志框里');
+  const boxText = textOf(logBoxes[0]);
+  assert.ok(boxText.includes('最近跳过') && boxText.includes('顺延中的候选') && boxText.includes('按会话反馈'), '三段都在同一个框里');
+  const logLines = findNodes(logBoxes[0], (n) => n.props && n.props.style && n.props.style.flexWrap === 'wrap' && n.props.style.padding === '2px 0');
+  assert.ok(logLines.length >= 3, '每条记录是框内普通一行');
+  assert.equal(logLines[0].props.style.border, undefined, '行不带独立边框');
+  const clear = findNodes(render(runtimeLoaded), (n) => n.type === 'button' && n.props && n.props['aria-label'] === '清空记录');
+  assert.equal(clear.length, 1, '运行页提供清空记录按钮');
+  assert.equal(clear[0].props.disabled, false);
+  const emptyClear = findNodes(render({ ...runtimeLoaded, 19: { recent: [], deferred: [], byTarget: [] } }),
+    (n) => n.type === 'button' && n.props && n.props['aria-label'] === '清空记录')[0];
+  assert.equal(emptyClear.props.disabled, true, '无记录时清空按钮禁用');
+  assert.ok(src.includes("action: 'clearSkip'"), '清空走独立 mutate 动作');
+});
+
+test('清空跳过记录只清 skipLog/deferred，不动配额与反馈', async () => {
+  resetState();
+  const now = Date.now();
+  const s = readState();
+  s.skipLog = [{ at: now, sessionId: 's1', reason: 'target-daily-cap' }];
+  s.deferred = [{ sessionId: 's1', at: now, reason: 'target-daily-cap', count: 2 }];
+  s.byTarget = { s1: { dayCount: 2, dayKey: localDayKey(new Date(now)), consecutiveMisses: 3, cooldownUntil: now + 60000 } };
+  writeState(s);
+  const routes = [];
+  mount({}, { webServer: { register(route) { routes.push(route); return () => {}; } } });
+  const route = routes.find((r) => String(r.path).endsWith('/mutate'));
+  const req = Readable.from([Buffer.from(JSON.stringify({ action: 'clearSkip' }))]);
+  req.method = 'POST';
+  req.headers = { 'content-type': 'application/json', host: '127.0.0.1:1234' };
+  req.socket = { remoteAddress: '127.0.0.1' };
+  let status = 0;
+  let body = null;
+  const res = { writeHead(s) { status = s; }, end(b) { body = JSON.parse(String(b)); } };
+  await route.handler(req, res);
+  assert.equal(status, 200);
+  assert.equal(body.ok, true);
+  assert.equal(body.value.recent.length, 0);
+  assert.equal(body.value.deferred.length, 0);
+  const after = readState();
+  assert.equal(after.skipLog.length, 0);
+  assert.equal(Object.keys(after.deferred).length, 0);
+  assert.equal(after.byTarget.s1.dayCount, 2, '今日配额不动');
+  assert.equal(after.byTarget.s1.consecutiveMisses, 3, '连续未回复反馈不动');
+});
+
+test('审查回归：重启保留按目标统计/顺延/跳过日志，目标冷却不牵连全局', async () => {
+  resetState();
+  const now = Date.now();
+  const s = readState();
+  s.byTarget = { s1: { dayKey: localDayKey(), dayCount: 2, consecutiveMisses: 1, cooldownUntil: 0, warmUntil: 0, lastFireAt: now - 1000 } };
+  s.deferred = { s2: { at: now - 5000, reason: 'agent-busy', count: 1 } };
+  s.skipLog = [{ at: now - 5000, sessionId: 's2', reason: 'agent-busy' }];
+  writeState(s);
+
+  const { engine } = mount({ enabled: true }, {});
+  engine.start();
+  try {
+    const live = engine.getState();
+    assert.equal(live.byTarget.s1.dayCount, 2, '重启后目标统计不丢');
+    assert.equal(live.deferred.s2.reason, 'agent-busy', '重启后顺延队列不丢');
+    assert.equal(live.skipLog.length, 1, '重启后跳过日志不丢');
+  } finally {
+    engine.stop();
+  }
+
+  // s1 连续 3 次未回复只冷却 s1，s2 穿插回复使全局 misses 归零，不打开全局冷却
+  resetState();
+  const f = readState();
+  const cfg = { ...DEFAULTS, enabled: true, coolAfterMisses: 3, coolMs: 3600_000, replyWindowMs: 1000 };
+  const fb = feedbackConfig(cfg);
+  const events = [];
+  const lookup = async (sid) => (sid === 's2' ? events : []);
+  const pending = [
+    { pendingId: 'p1', sessionId: 's1', at: now - 150000 },
+    { pendingId: 'p2', sessionId: 's2', at: now - 130000 },
+    { pendingId: 'p3', sessionId: 's1', at: now - 110000 },
+    { pendingId: 'p4', sessionId: 's1', at: now - 90000 },
+  ];
+  await resolvePending(f, lookup, cfg, now - 6000);
+  f.pending = pending;
+  events.push({ seq: 1, type: 'user/message', time: now - 125000, data: { id: 'x', source: { kind: 'user' }, content: [{ type: 'text', text: '嗯' }] } });
+  const outcome = await resolvePending(f, lookup, cfg, now);
+  assert.equal(f.cooldownUntil, 0, '目标级冷却不打开全局冷却');
+  assert.ok(f.byTarget.s1.cooldownUntil > now, 's1 仍处于目标级冷却');
+  assert.equal(targetLimit(cfg, f, 's1', now), 'target-cooldown');
+  assert.equal(targetLimit(cfg, f, 's2', now), '', 's2 不受 s1 目标级冷却牵连');
+  assert.ok(outcome.resolved.some((r) => r.status === 'target-cooldown'));
+  assert.equal(feedbackSummary(f, cfg, now).targetCooling, true);
+
+  // 手动解除冷却同时清掉目标级冷却
+  const { engine: e2 } = mount(cfg, {});
+  e2.start();
+  Object.assign(e2.getState(), { byTarget: { s1: f.byTarget.s1 }, cooldownUntil: now + 60000, warmUntil: now + 60000 });
+  const fbAfter = e2.clearCooldown();
+  assert.equal(e2.getState().byTarget.s1.cooldownUntil, 0, '解除冷却清掉目标级冷却');
+  assert.equal(fbAfter.targetCooling, false);
+  e2.stop();
+});
+
+test('审查回归：顺延首次入队时间稳定、表单保存字段齐全、文案同源', () => {
+  const { render, src } = SETTINGS;
+  const s = readState();
+  const now = Date.now();
+  recordSkip(s, 's1', 'agent-busy', now - 5000);
+  recordSkip(s, 's1', 'agent-busy', now - 1000);
+  assert.equal(s.deferred.s1.at, now - 5000, '重复受限不刷新首次入队时间');
+  assert.equal(s.deferred.s1.count, 2);
+
+  assert.ok(/maxPerTargetPerDay:\s*Number\(cfg\.maxPerTargetPerDay\)/.test(src), '保存补丁包含单会话上限');
+  assert.ok(src.includes('fbTargetCoolActive') && src.includes('fbMisses'), '目标级冷却与连续未回复文案同源');
+  assert.ok(!/t\('fbPending'\)\s*\+\s*'\s*'\s*\+\s*s\.consecutiveMisses/.test(src));
+
+  const base = { 0: { status: 'ready' }, 1: draftOf({ ...DEFAULTS, enabled: true }), 4: true,
+    18: JSON.stringify(draftOf({ ...DEFAULTS, enabled: true })),
+    8: { status: 'normal', targetCooling: true, coolAfterMisses: 3, consecutiveMisses: 0, pendingCount: 0, byTarget: [] },
+    19: { byTarget: [{ sessionId: 'abcdef123456', status: 'cooling', dayCount: 1, consecutiveMisses: 3 }] },
+  };
+  const text = textOf(render({ ...base, 13: 'runtime' }));
+  assert.ok(text.includes('连续未回复 3'), '目标行用连续未回复而非待判定');
+  const clearBtns = findNodes(render({ ...base, 13: 'timing' }), (n) => n.type === 'button'
+    && (n.children || []).includes('立即解除冷却'));
+  assert.equal(clearBtns.length, 1, '目标级冷却可手动解除');
+});
+
+test('复验回归：覆盖层限流生效、热聊目标提权且不受最小空闲误拒', async () => {
+  const { rankCandidates, targetLimit } = await import('../lib/targets.js');
+  const now = Date.now();
+  const st = {
+    lastFireAt: now - 60_000,
+    lastFireBySession: { s1: now - 60_000, s2: now - 10 * 60_000 },
+    byTarget: { s2: { warmUntil: now + 10 * 60_000 } },
+  };
+  const ranked = rankCandidates([{ sessionId: 's1' }, { sessionId: 's2' }], st, now);
+  assert.equal(ranked[0].sessionId, 's2', '热聊目标在非顺延组优先');
+  const cfg = { ...DEFAULTS, enabled: true, intervalMs: 30 * 60_000, minIdleMs: 5 * 60_000, warmFactor: 0.7 };
+  assert.equal(targetLimit(cfg, st, 's2', now), '', '热聊目标按较小的最小空闲判定，不被长冷却间隔误拒');
+  assert.equal(targetLimit(cfg, st, 's1', now), 'idle', '普通目标仍遵守最小空闲');
+
+  resetState();
+  const cfgOverride = { ...DEFAULTS, enabled: true, quietHours: '00:00-23:59' };
+  assert.equal(targetLimit(cfgOverride, {}, 's-ws', now), 'quiet', '覆盖层静默时段生效');
+  const indexSrc = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf-8');
+  assert.ok(/'maxPerDay',\s*'quietHours',\s*'minIdleMs'/.test(indexSrc), 'limitConfigOf 转发覆盖层全局限流字段');
+});
+
+test('场景化：活跃时段、对方在聊、待回复与沉默选择', async () => {
+  const { buildProactivePrompt, occasionGate, recentUserMessage, DECLINE_RE, PROACTIVE_TONE } =
+    await import('../lib/occasion.js');
+  const cfg = { ...DEFAULTS, sceneAware: true, activeHours: '11:00-13:00,17:30-22:00' };
+  const noon = new Date(2026, 11, 29, 12, 10).getTime();
+  const lateNight = new Date(2026, 11, 29, 23, 10).getTime();
+
+  assert.equal(occasionGate(cfg, {}, 's1', null, lateNight).code, 'outside-active-hours');
+  assert.equal(occasionGate(cfg, {}, 's1', null, noon).ok, true, '活跃时段允许');
+  assert.equal(occasionGate(cfg, { pending: [{ sessionId: 's1' }] }, 's1', null, noon).code, 'awaiting-reply');
+  assert.equal(occasionGate(cfg, {}, 's1', { text: '在', at: noon - 60_000 }, noon).code, 'user-active');
+  assert.equal(occasionGate({ ...cfg, sceneAware: false }, {}, 's1', null, lateNight).ok, true, '关闭场景化后不按时段拦');
+  assert.equal(occasionGate(cfg, {}, 's1', null, noon, { force: true }).code, 'manual', '手动触发可绕过时段');
+
+  const events = [
+    { seq: 1, type: 'user/message', time: noon - 3600_000, data: { content: [{ type: 'text', text: '上次那个方案我改好了' }] } },
+    { seq: 2, type: 'user/message', time: noon - 3000_000, data: { content: [{ type: 'text', text: buildProactivePrompt(PROACTIVE_TONE) }], source: { kind: 'proactive' } } },
+  ];
+  assert.equal(recentUserMessage(events).text, '上次那个方案我改好了', '注入的主动提示不算真人发言');
+  assert.equal(recentUserMessage([
+    { seq: 9, type: 'user/message', time: new Date(noon - 30_000).toISOString(), data: { content: [{ type: 'text', text: '刚出门' }] } },
+  ]).at, noon - 30_000, '字符串时间戳也能解析');
+
+  const prompt = buildProactivePrompt(PROACTIVE_TONE, {
+    date: new Date(noon), label: '12:10', scene: 'follow-up', recentUser: recentUserMessage(events), pendingForTarget: 0,
+  });
+  assert.ok(!prompt.includes('主动找老大聊天') && !prompt.includes('PPT 写好了没'), '去掉元指令与写死范例');
+  assert.ok(prompt.includes('上次那个方案我改好了') && prompt.includes('12:10'), '给真实上下文与时间');
+  assert.ok(prompt.includes('不发送'), '允许模型判断没话可说就沉默');
+  assert.equal(DECLINE_RE.test('不发送。'), true);
+  assert.equal(DECLINE_RE.test('不发送，今天太累了'), true, '带理由的沉默也不外发');
+  assert.equal(DECLINE_RE.test('不发这个，帮我查一下'), false);
+
+  const idx = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf-8');
+  assert.ok(idx.includes("source: { kind: 'proactive' }") && idx.includes("'scene-decline'"), '引擎标记注入并尊重沉默决定');
+  assert.ok(idx.includes("Math.random() * 2 - 1) * jitter"), '轮询按 intervalJitter 随机浮动');
+  assert.equal(validatePatch({ activeHours: '25:00-26:00' }, DEFAULTS).ok, false, '非法活跃时段被拒');
+  assert.equal(validatePatch({ activeHours: '11:00-13:00,17:30-22:00', sceneAware: true }, DEFAULTS).ok, true);
+});
+
+test('设置页场景开关与活跃时段：草稿、校验与保存补丁同源', () => {
+  const { render, src } = SETTINGS;
+  const base = render({ 0: { status: 'ready' }, 1: draftOf({ ...DEFAULTS, enabled: true }), 13: 'timing' });
+  const body = textOf(base);
+  assert.ok(body.includes('按场景决定是否开口') && body.includes('适合主动的时段'), '节奏页展示场景开关与时段');
+  const bad = render({ 0: { status: 'ready' }, 1: draftOf({ ...DEFAULTS, enabled: true, activeHours: '99:00-99:01' }), 13: 'timing' });
+  assert.ok(findNodes(bad, (n) => n.type === 'button' && n.props?.disabled === true).length > 0, '非法时段禁用保存');
+  assert.ok(src.includes('sceneAware: cfg.sceneAware !== false') && src.includes('activeHours: typeof cfg.activeHours'), '保存补丁带场景配置');
+  const timing = textOf(render({ 0: { status: 'ready' }, 1: draftOf({ ...DEFAULTS, enabled: true }), 13: 'timing' }));
+  assert.ok(timing.includes('下一次开口') && timing.includes('实际随机区间') && timing.includes('参考近几条对话') && timing.includes('连续未回复上限'), '节奏页展示下次触发、随机区间与上下文/未回复限额');
+  const delivery = textOf(render({ 0: { status: 'ready' }, 1: draftOf({ ...DEFAULTS, enabled: true }), 13: 'delivery' }));
+  assert.ok(delivery.includes('单轮气泡预算'), '投递页展示插件自有气泡预算');
+  const legacy = { ...DEFAULTS, enabled: true };
+  for (const k of ['intervalJitter', 'maxUnanswered', 'contextMessages', 'maxBubblesPerRound']) delete legacy[k];
+  const fnBlock = src.match(/function normalizeDraftConfig\(config\) \{[\s\S]*?\n    \}/);
+  assert.ok(fnBlock, 'normalizeDraftConfig found');
+  const fdBlock = src.match(/const FIELD_DEFAULTS = Object\.freeze\(\{[\s\S]*?\}\);/);
+  assert.ok(fdBlock, 'FIELD_DEFAULTS found');
+  const clientFieldDefaults = vm.runInNewContext('(' + fdBlock[0].replace(/^const FIELD_DEFAULTS = /, '').replace(/;\s*$/, '') + ')');
+  const norm = vm.runInNewContext('(' + fnBlock[0] + ')', { msToMin: (ms) => ms / 60000, FIELD_DEFAULTS: clientFieldDefaults });
+  const normalized = norm(legacy);
+  assert.equal(normalized.intervalJitter, 0.25);
+  assert.equal(normalized.maxUnanswered, 3);
+  assert.equal(normalized.contextMessages, 6);
+  assert.equal(normalized.maxBubblesPerRound, DEFAULTS.maxBubblesPerRound);
+  assert.deepEqual({ ...clientFieldDefaults }, {
+    intervalJitter: DEFAULTS.intervalJitter,
+    maxUnanswered: DEFAULTS.maxUnanswered,
+    contextMessages: DEFAULTS.contextMessages,
+    maxBubblesPerRound: DEFAULTS.maxBubblesPerRound,
+  }, '设置页新增字段默认与后端 DEFAULTS 同源');
+  const statusOf = (tree) => findNodes(tree, (n) => n.type === 'span' && n.props && n.props.role === 'status')[0].children.join('');
+  const normalizedDraft = draftOf(normalized);
+  assert.equal(statusOf(render({ 0: { status: 'ready' }, 1: normalizedDraft, 18: JSON.stringify(normalizedDraft), 13: 'timing' })), '所有改动已保存', '旧配置补默认值后草稿合法');
+});
+
+test('多轮真实上下文与未回复次数：注入提示词且达到上限就跳过', () => {
+  const now = new Date('2026-12-29T12:00:00+08:00').getTime();
+  const sid = 'sess-ctx';
+  const msg = (type, minutesAgo, text, source) => ({
+    type, time: new Date(now - minutesAgo * 60_000).toISOString(),
+    data: { source: source || {}, content: [{ type: 'text', text }] },
+  });
+  const events = [
+    msg('user/message', 40, '昨天那个方案我改好了'),
+    msg('assistant/message', 38, '改完啦？要不要一起过一遍'),
+    msg('user/message', 20, '等下我先看两眼'),
+    msg('assistant/message', 19, '不发送'),
+  ];
+  const ctx = recentContext(events, { limit: 6 });
+  assert.equal(ctx.length, 3, '过滤沉默与注入标记，保留真人及自己的主动消息');
+  assert.deepEqual(ctx.map((m) => m.role), ['user', 'bot', 'user']);
+  const state = {
+    events: [
+      { type: 'send', sessionId: sid, at: now - 90 * 60_000, ok: 2 },
+      { type: 'send', sessionId: sid, at: now - 60 * 60_000, ok: 1 },
+      { type: 'send', sessionId: sid, at: now - 30 * 60_000, ok: 3 },
+    ],
+    lastOpenings: [{ at: new Date(now - 90 * 60_000).toISOString(), sessionId: sid, text: '昨天那个方案改好了吗' }],
+  };
+  assert.equal(unansweredCount(state, sid), 3);
+  const gate = occasionGate({ ...DEFAULTS, maxUnanswered: 3, activeHours: '' }, state, sid, ctx[ctx.length - 1], now, { events });
+  assert.equal(gate.ok, false);
+  assert.equal(gate.code, 'unanswered-limit');
+  const prompt = buildProactivePrompt(PROACTIVE_TONE, gate);
+  assert.ok(prompt.includes('已连续 3 次主动消息没收到对方回复'), '未回复次数进提示词');
+  assert.ok(prompt.includes('昨天那个方案我改好了') && prompt.includes('改完啦？要不要一起过一遍'), '多轮上下文进提示词');
+  assert.ok(prompt.includes('不发送'));
+  assert.equal(occasionGate({ ...DEFAULTS, maxUnanswered: 0, activeHours: '' }, state, sid, ctx[ctx.length - 1], now, { events }).ok, true, '0 表示不限制');
+});
+
+test('插件自有气泡预算：合并相邻段不丢内容、限流重试、插话停发', async () => {
+  const steps = [
+    { text: '诶，', pauseMs: 300 }, { text: '昨天那个方案', pauseMs: 400 },
+    { text: '改完了吗？', pauseMs: 500 }, { text: '我刚看到', pauseMs: 300 },
+    { text: '你发的那版。', pauseMs: 0 },
+  ];
+  const plan = budgetSteps(steps, 2);
+  assert.equal(plan.steps.length, 2, '预算 2 条');
+  assert.equal(plan.steps.map((s) => s.text).join(''), steps.map((s) => s.text).join(''), '合并后不丢内容');
+  assert.equal(plan.merged, 3);
+  const sent = [];
+  let interrupted = false;
+  const res = await deliverBudgeted(steps, 'bot-1', { kind: 'user' }, {
+    maxBubbles: 2,
+    send: async (b, d, text) => { sent.push(text); },
+    isInterrupted: () => interrupted,
+    sleep: () => {},
+    retryDelayMs: 1,
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(res.ok, 2);
+  assert.equal(res.merged, 3);
+
+  let calls = 0;
+  const retry = await deliverBudgeted([{ text: 'hi', pauseMs: 0 }], 'bot-1', {}, {
+    maxBubbles: 3,
+    send: async () => { calls += 1; if (calls === 1) { const e = new Error('429'); e.code = 'channel-rate-limit'; throw e; } },
+    sleep: () => {}, retryDelayMs: 1,
+  });
+  assert.equal(retry.ok, 1);
+  assert.equal(calls, 2, '单条限流退避重试一次');
+
+  const stopped = await deliverBudgeted(steps, 'bot-1', {}, {
+    maxBubbles: 5,
+    send: async () => { interrupted = true; },
+    isInterrupted: () => interrupted,
+    sleep: () => {},
+  });
+  assert.equal(stopped.ok, 1, '首条发出后检测到插话');
+  assert.equal(stopped.results.length, 1, '余下气泡不再发');
+  assert.equal(stopped.stopped, 'user-interrupted', '用户插话立即停发');
+});
+
+test('新配置范围与下次调度时间落盘可被状态接口读出', async () => {
+  assert.equal(validatePatch({ intervalJitter: 0.25, maxBubblesPerRound: 3, contextMessages: 6, maxUnanswered: 3 }, DEFAULTS).ok, true);
+  assert.equal(validatePatch({ intervalJitter: 0.9 }, DEFAULTS).ok, false);
+  assert.equal(validatePatch({ maxBubblesPerRound: 0 }, DEFAULTS).ok, false);
+  assert.equal(validatePatch({ contextMessages: 99 }, DEFAULTS).ok, false);
+  assert.equal(validatePatch({ maxUnanswered: -1 }, DEFAULTS).ok, false);
+  resetState();
+  writeState({ ...readState(), nextFireAt: Date.now() + 600_000 });
+  const routes = [];
+  const { engine } = mount({ enabled: false }, { webServer: { register: (r) => { routes.push(r); return () => {}; } } });
+  const statusRoute = routes.find((r) => String(r.path).endsWith('/status'));
+  assert.ok(statusRoute, '/status 路由已注册');
+  let raw = '';
+  const req = Readable.from([]);
+  req.method = 'GET'; req.headers = { host: '127.0.0.1:1234' }; req.socket = { remoteAddress: '127.0.0.1' };
+  await statusRoute.handler(req, { writeHead() {}, end(b) { raw = String(b); } });
+  const data = JSON.parse(raw).value;
+  assert.ok(data.runtime.nextFireAt > Date.now(), '/status 暴露落盘的下次触发时间');
+  assert.equal(data.config.intervalJitter, DEFAULTS.intervalJitter);
+  assert.equal(data.config.maxBubblesPerRound, DEFAULTS.maxBubblesPerRound);
+  engine.stop();
+});
+
+test('会话覆写在全局生效范围下依然独立生效，含备注名', () => {
+  const raw = {
+    ...DEFAULTS, enabled: true, scope: 'global', intervalMs: 1_800_000,
+    sessions: { s1: { remark: '常联系的人', intervalMs: 300_000, enabled: false, activeHours: '14:00-16:00' } },
+  };
+  const one = resolveConfig(raw, { cwd: '/w', sessionId: 's1' });
+  assert.equal(one.remark, '常联系的人');
+  assert.equal(one.intervalMs, 300_000);
+  assert.equal(one.enabled, false);
+  assert.equal(one.activeHours, '14:00-16:00');
+  assert.equal(one.match, 'session');
+  const other = resolveConfig(raw, { cwd: '/w', sessionId: 's2' });
+  assert.equal(other.intervalMs, 1_800_000);
+  assert.equal(other.match, 'global');
+});
+
+test('设置页会话页可编辑备注与单独覆写，非法覆写阻止保存', () => {
+  const { render, t } = SETTINGS;
+  const cfg = draftOf({ ...DEFAULTS, enabled: true, sessions: { s1: { remark: '常联系的人', intervalMs: 300_000 } } });
+  const loaded = { 0: { status: 'ready' }, 1: cfg, 4: true, 18: JSON.stringify(cfg), 13: 'session' };
+  loaded[2] = [{ sessionId: 's1', cwd: '/w', title: '原会话标题' }];
+  const tree = render(loaded);
+  const text = textOf(tree);
+  assert.ok(text.includes(t('sessionOverride')));
+  assert.ok(text.includes('常联系的人'), '备注名显示在会话下拉');
+  assert.ok(text.includes('5'), '单独间隔 300000ms 显示为 5 分钟');
+  const bad = render({ ...loaded, 1: draftOf({ ...DEFAULTS, sessions: { s1: { remark: 'x'.repeat(41) } } }) });
+  assert.ok(textOf(bad).includes(t('invalidRemark').replace('{n}', '40')), '超长备注给出校验提示');
+  const save = findNodes(bad, (n) => n.type === 'button' && (n.children || []).includes(t('save')))[0];
+  assert.equal(save.props.disabled, true, '非法覆写禁用保存');
+});
+
+test('会话下拉选中第二项后表单切到该会话，不会被重置回第一项', () => {
+  const { render, t } = SETTINGS;
+  const cfg = draftOf({ ...DEFAULTS, enabled: true, sessions: {
+    s1: { remark: '第一位' },
+    s2: { remark: '第二位', intervalMs: 600_000 },
+  } });
+  const loaded = {
+    0: { status: 'ready' }, 1: cfg, 4: true, 18: JSON.stringify(cfg), 13: 'session',
+    2: [{ sessionId: 's1', cwd: '/w', title: '会话一' }, { sessionId: 's2', cwd: '/w', title: '会话二' }],
+  };
+  const selected = render({ ...loaded, 20: 's2' });
+  const select = findNodes(selected, (n) => n.type === 'select' && n.props && n.props['aria-label'] === t('chooseSession'))[0];
+  assert.equal(select.props.value, 's2', '下拉保持用户选中的会话');
+  const remark = findNodes(selected, (n) => n.type === 'input' && n.props && n.props['aria-label'] === t('remark'))[0];
+  assert.equal(remark.props.value, '第二位', '备注名跟着选中会话切换');
+  assert.equal(textOf(selected).includes('10'), true, '单独间隔跟着选中会话切换');
+});
+
+test('真人开口即时重排并推送倒计时 runtime 帧', async () => {
+  resetState();
+  const wxDir = path.join(TMP, 'integrations', 'dsh-weixin');
+  fs.mkdirSync(wxDir, { recursive: true });
+  fs.writeFileSync(path.join(wxDir, 'config.json'), JSON.stringify({ accounts: [{ botId: 'bot-1' }] }));
+  fs.mkdirSync(path.join(wxDir, 'accounts', 'bot-1'), { recursive: true });
+  fs.writeFileSync(path.join(wxDir, 'accounts', 'bot-1', 'state.json'),
+    JSON.stringify({ sessions: { 'p2p:u1': 's1' } }));
+  const routes = [];
+  const catalog = { list: async () => [{ sessionId: 's1', cwd: '/w', title: 'A', userId: 'u1', updatedAt: 100 }] };
+  const cfg = { ...DEFAULTS, ...FAST, enabled: true, scope: 'global', activeHours: '', quietHours: '' };
+  const { engine } = mount(cfg, {
+    agents: { get: () => ({ status: 'idle', model: 'm', session: { events: [], seq: 0 }, whenIdle: async () => {} }) },
+    im: { listBots: async () => [{ botId: 'bot-1', channel: 'weixin' }], send: async () => ({ id: 'ok' }) },
+    sessionQuery: catalog, sessions: catalog,
+    webServer: { register: (r) => { routes.push(r); return () => {}; } },
+  });
+  const eventsRoute = routes.find((r) => String(r.path).endsWith('/events'));
+  assert.ok(eventsRoute, '/events 路由已注册');
+  const frames = [];
+  let ended = false;
+  const client = {
+    write: (f) => frames.push(String(f)),
+    writeHead() {}, flushHeaders() {},
+    on: (ev, cb) => { if (ev === 'close') client.closeCb = cb; },
+    end: () => { ended = true; },
+  };
+  const req = Object.assign(new EventEmitter(), { method: 'GET', headers: { host: '127.0.0.1:1234' }, socket: { remoteAddress: '127.0.0.1' } });
+  await eventsRoute.handler(req, client);
+  assert.equal(frames.some((f) => f.startsWith('event: catalog')), true, '连接时先推目录');
+  const before = engine.getState().nextFireAt;
+  assert.ok(before > 0, '启动时已排定下次触发');
+  assert.equal(engine.onUserMessage('s1'), true, '真人消息触发重排');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.notEqual(engine.getState().nextFireAt, before, '下次触发时间被重新排定');
+  assert.ok(frames.some((f) => f.startsWith('event: runtime')), 'runtime 帧已推送，倒计时即时刷新');
+  req.emit('close');
+  assert.equal(ended, false, '客户端断开由 SSE 流自行清理');
+  engine.stop();
+});
+
+test('默认配置贴合真实低压节奏：时段不撞静默、限额克制、与 README 同源', () => {
+  const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.equal(DEFAULTS.quietHours, '20:00-09:00');
+  assert.equal(DEFAULTS.enabled, true, '默认与本机当前启用状态一致');
+  assert.equal(DEFAULTS.scope, 'workspace', '默认与本机当前生效范围一致');
+  assert.equal(DEFAULTS.intervalMs, 40 * 60 * 1000, '默认与本机当前主动间隔一致');
+  assert.equal(DEFAULTS.activeHours, '09:30-11:30,13:30-20:00');
+  assert.equal(DEFAULTS.maxPerDay, 6);
+  assert.equal(DEFAULTS.maxChars, 45);
+  assert.equal(DEFAULTS.minChars, 10);
+  assert.equal(DEFAULTS.pacePerCharMs, 60);
+  assert.equal(DEFAULTS.intervalJitter, 0.25);
+  assert.equal(DEFAULTS.maxUnanswered, 3);
+  assert.equal(DEFAULTS.maxBubblesPerRound, 2);
+  assert.equal(DEFAULTS.contextMessages, 6);
+  assert.equal(DEFAULTS.enabled, true, '默认配置与本机当前配置对齐');
+  // 活跃时段的每一分钟都不落在静默时段里
+  const mins = (s) => s.split(',').map((r) => {
+    const [a, b] = r.trim().split('-').map((x) => {
+      const [h, m] = x.split(':').map(Number);
+      return h * 60 + m;
+    });
+    return [a, b < a ? b + 1440 : b];
+  });
+  const activeRanges = mins(DEFAULTS.activeHours);
+  const quietRanges = mins(DEFAULTS.quietHours).map(([a, b]) => (b > 1440 ? [a - 1440, b - 1440] : [a, b]));
+  for (const [a, b] of activeRanges) {
+    for (let m = a; m < b; m++) {
+      assert.ok(!quietRanges.some(([qa, qb]) => m >= qa && m < qb), `${m} 分钟不应同时活跃又静默`);
+    }
+  }
+  for (const token of ['`20:00-09:00`', '`09:30-11:30,13:30-20:00`', '6 轮', '45', '10', '60 毫秒', '40 分钟', '2 条']) {
+    assert.ok(readme.includes(token), 'README 写明默认 ' + token);
+  }
+});
+
+test('摘要页描述不写定时与默认关闭，README 不带版本信息', () => {
+  const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'));
+  assert.ok(zh.meta.description.includes('主动找你聊天'), '摘要保留主动聊天定位');
+  assert.ok(!zh.meta.description.includes('定时'), '摘要不写定时');
+  assert.ok(!zh.meta.description.includes('默认关闭'), '摘要与默认开启一致');
+  const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'));
+  assert.ok(!/on a timer|Off by default/i.test(en.meta.description), '英文摘要同步去定时与默认关闭');
+  const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.ok(!/v\d+\.\d+\.\d+/.test(readme), 'README 不写版本信息');
+  assert.ok(readme.includes('一个可滚动日志框'), 'README 与跳过日志展示一致');
 });

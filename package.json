@@ -1,6 +1,6 @@
 {
   "name": "dsh-proactive-chat",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "主动对话 + 回复拆多条小消息，像真人一样陪老大聊天；不写死微信，支持全局/工作区/会话三档生效范围。",
   "type": "module",
   "license": "MIT",
@@ -37,6 +37,9 @@
     "lib/state.js",
     "lib/feedback.js",
     "lib/limits.js",
+    "lib/delivery.js",
+    "lib/occasion.js",
+    "lib/targets.js",
     "cordis.patch.yml",
     "README.md",
     "locale/en.json",
